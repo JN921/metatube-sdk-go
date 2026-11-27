@@ -50,6 +50,6 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/${{ github.repository_owner }}/metatube-server:fix-fanza-jav321-r18dev
+            ghcr.io/jn921/metatube-server:fix-fanza-jav321-r18dev
           cache-from: type=gha
           cache-to: type=gha,mode=max
