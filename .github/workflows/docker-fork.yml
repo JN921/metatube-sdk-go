@@ -1,13 +1,15 @@
-# Fork-only image build for the FANZA/JAV321 fix branch.
+# Fork-only image build for main and the FANZA/JAV321 fix branch.
 # Upstream docker.yml only builds main/tags into
-# ghcr.io/metatube-community, so this one builds the fix branch into
-# this fork's own registry instead. Triggered by pushing to the branch
-# or manually from the Actions tab.
+# ghcr.io/metatube-community, so this one builds into this fork's own
+# registry instead. Triggered by pushing to main or the fix branch,
+# or manually from the Actions tab. Tag follows the branch: main gets
+# :main, the fix branch keeps :fix-fanza-jav321-r18dev.
 name: Build Fork Docker Image
 
 on:
   push:
     branches:
+      - 'main'
       - 'fix/fanza-jav321-r18dev'
   workflow_dispatch:
 
@@ -42,6 +44,15 @@ jobs:
           username: ${{ github.repository_owner }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Set image tag from branch
+        id: tag
+        run: |
+          if [ "${{ github.ref_name }}" = "main" ]; then
+            echo "tag=main" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=fix-fanza-jav321-r18dev" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and Push
         uses: docker/build-push-action@v7
         with:
@@ -50,6 +61,6 @@ jobs:
           push: true
           platforms: linux/amd64,linux/arm64
           tags: |
-            ghcr.io/jn921/metatube-server:fix-fanza-jav321-r18dev
+            ghcr.io/jn921/metatube-server:${{ steps.tag.outputs.tag }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
