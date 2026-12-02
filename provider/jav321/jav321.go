@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -220,6 +221,16 @@ func (jav *JAV321) NormalizeMovieKeyword(keyword string) string {
 }
 
 func (jav *JAV321) SearchMovie(keyword string) (results []*model.MovieSearchResult, err error) {
+	// The /search POST no longer works: the site now answers 200 with a
+	// <script src="/img/d30.js"> anti-bot page instead of the 302 to
+	// /video/<id> this code waited for. The video page itself still
+	// serves, so resolve the code to a video id and fetch it directly.
+	// Anything this cannot resolve falls through to the old POST path.
+	if id := toJAV321VideoID(keyword); id != "" {
+		if info, infoErr := jav.GetMovieInfoByID(id); infoErr == nil && info.IsValid() {
+			return []*model.MovieSearchResult{info.ToSearchResult()}, nil
+		}
+	}
 	c := jav.ClonedCollector()
 	c.ParseHTTPErrorResponse = true
 	c.SetRedirectHandler(func(req *http.Request, via []*http.Request) error {
@@ -247,6 +258,21 @@ func (jav *JAV321) SearchMovie(keyword string) (results []*model.MovieSearchResu
 		err = postErr
 	}
 	return
+}
+
+func toJAV321VideoID(keyword string) string {
+	// "SSIS-033" -> "ssis00033", "MIDV-005" -> "midv00005". Already-formed
+	// ids (e.g. "heyzo2818") and special codes do not match this shape
+	// and are left to the old search path.
+	ss := regexp.MustCompile(`(?i)^([a-z]+)-?(\d{1,5})$`).FindStringSubmatch(strings.TrimSpace(keyword))
+	if len(ss) != 3 {
+		return ""
+	}
+	n, err := strconv.Atoi(ss[2])
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("%s%05d", strings.ToLower(ss[1]), n)
 }
 
 func init() {

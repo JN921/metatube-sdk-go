@@ -59,6 +59,10 @@ const (
 	movieDigitalCinemaURL  = "https://video.dmm.co.jp/cinema/content/?id=%s"
 	movieMonoDVDURL        = "https://www.dmm.co.jp/mono/dvd/-/detail/=/cid=%s/"
 	movieMonoAnimeURL      = "https://www.dmm.co.jp/mono/anime/-/detail/=/cid=%s/"
+	// r18.dev mirrors the DMM catalogue as plain JSON. Fallback only,
+	// used when DMM itself fails or dropped the title (e.g. Prestige).
+	r18devDetailURL   = "https://r18.dev/videos/vod/movies/detail/-/dvd_id=%s/json"
+	r18devCombinedURL = "https://r18.dev/videos/vod/movies/detail/-/combined=%s/json"
 )
 
 const regionNotAvailable = "not-available-in-your-region"
@@ -122,14 +126,196 @@ func (fz *FANZA) getHomepagesByID(id string) []string {
 
 func (fz *FANZA) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
 	for _, homepage := range fz.getHomepagesByID(id) {
-		if info, err = fz.GetMovieInfoByURL(homepage); errors.Is(err, ErrRegionNotAvailable) || err == nil && info.IsValid() {
+		if info, err = fz.GetMovieInfoByURL(homepage); err == nil && info.IsValid() {
 			return
 		}
+	}
+	// DMM failed on every homepage (region block / title dropped from the
+	// catalogue): fall back to the r18.dev JSON mirror before giving up.
+	if info, err = fz.getMovieInfoByR18Dev(ParseNumber(id)); err == nil && info.IsValid() {
+		return
 	}
 	if err != nil && err.Error() == http.StatusText(http.StatusNotFound) {
 		err = provider.ErrInfoNotFound
 	}
 	return
+}
+
+// r18DevDetail is the subset of the r18.dev detail JSON this fallback
+// needs. The combined page carries the Japanese title/series/actresses.
+type r18DevDetail struct {
+	ContentID      string `json:"content_id"`
+	Title          string `json:"title"`
+	Director       string `json:"director"`
+	ReleaseDate    string `json:"release_date"`
+	RuntimeMinutes int    `json:"runtime_minutes"`
+	Maker          struct {
+		Name string `json:"name"`
+	} `json:"maker"`
+	Label struct {
+		Name string `json:"name"`
+	} `json:"label"`
+	Series *struct {
+		Name string `json:"name"`
+	} `json:"series"`
+	Actresses []struct {
+		Name string `json:"name"`
+	} `json:"actresses"`
+	Categories []struct {
+		Name string `json:"name"`
+	} `json:"categories"`
+	Images struct {
+		JacketImage map[string]string `json:"jacket_image"`
+	} `json:"images"`
+	Sample struct {
+		High string `json:"high"`
+	} `json:"sample"`
+}
+
+type r18DevCombined struct {
+	ContentID    string `json:"content_id"`
+	TitleJA      string `json:"title_ja"`
+	SeriesNameJA string `json:"series_name_ja"`
+	Directors    []struct {
+		NameKanji string `json:"name_kanji"`
+	} `json:"directors"`
+	Actresses []struct {
+		NameKanji string `json:"name_kanji"`
+	} `json:"actresses"`
+	Categories []struct {
+		NameJA string `json:"name_ja"`
+	} `json:"categories"`
+	Gallery []struct {
+		ImageFull string `json:"image_full"`
+	} `json:"gallery"`
+	JacketFullURL  string `json:"jacket_full_url"`
+	JacketThumbURL string `json:"jacket_thumb_url"`
+	SampleURL      string `json:"sample_url"`
+}
+
+func (fz *FANZA) getR18DevJSON(rawURL string, v any) error {
+	// r18.dev 403s the Go default user-agent; a full browser one is needed.
+	req, err := http.NewRequest(http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+	req.Header.Set("Accept", "application/json")
+	resp, err := fz.httpClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return provider.ErrInfoNotFound
+	}
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// getMovieInfoByR18Dev fetches one title from r18.dev by its DVD code
+// (e.g. "ABF-115"). It returns provider.ErrInfoNotFound when the mirror
+// has no such title, so callers can fall through to the next source.
+func (fz *FANZA) getMovieInfoByR18Dev(code string) (*model.MovieInfo, error) {
+	var detail r18DevDetail
+	if err := fz.getR18DevJSON(fmt.Sprintf(r18devDetailURL, url.QueryEscape(code)), &detail); err != nil {
+		return nil, err
+	}
+	if detail.ContentID == "" || detail.Title == "" {
+		return nil, provider.ErrInfoNotFound
+	}
+
+	cover := ""
+	for _, v := range detail.Images.JacketImage {
+		if strings.TrimSpace(v) != "" {
+			cover = strings.TrimSpace(v)
+			break
+		}
+	}
+	info := &model.MovieInfo{
+		ID:              detail.ContentID,
+		Number:          ParseNumber(strings.Replace(code, "-", "", 1)),
+		Title:           detail.Title,
+		Provider:        fz.Name(),
+		Homepage:        fmt.Sprintf(movieDigitalAVURL, detail.ContentID),
+		Director:        detail.Director,
+		Actors:          []string{},
+		ThumbURL:        cover,
+		CoverURL:        cover,
+		PreviewImages:   []string{},
+		Genres:          []string{},
+		Runtime:         detail.RuntimeMinutes,
+		ReleaseDate:     parser.ParseDate(detail.ReleaseDate),
+		Maker:           detail.Maker.Name,
+		Label:           detail.Label.Name,
+		PreviewVideoURL: detail.Sample.High,
+	}
+	if detail.Series != nil {
+		info.Series = detail.Series.Name
+	}
+	for _, a := range detail.Actresses {
+		if a.Name != "" {
+			info.Actors = append(info.Actors, a.Name)
+		}
+	}
+	for _, g := range detail.Categories {
+		if g.Name != "" {
+			info.Genres = append(info.Genres, g.Name)
+		}
+	}
+
+	// Prefer the Japanese spellings from the combined page when available.
+	var combined r18DevCombined
+	if err := fz.getR18DevJSON(fmt.Sprintf(r18devCombinedURL, url.QueryEscape(detail.ContentID)), &combined); err == nil && combined.ContentID == detail.ContentID {
+		if strings.TrimSpace(combined.TitleJA) != "" {
+			info.Title = strings.TrimSpace(combined.TitleJA)
+		}
+		if strings.TrimSpace(combined.SeriesNameJA) != "" {
+			info.Series = strings.TrimSpace(combined.SeriesNameJA)
+		}
+		if len(combined.Directors) > 0 && combined.Directors[0].NameKanji != "" {
+			info.Director = combined.Directors[0].NameKanji
+		}
+		if len(combined.Actresses) > 0 {
+			actors := []string{}
+			for _, a := range combined.Actresses {
+				if strings.TrimSpace(a.NameKanji) != "" {
+					actors = append(actors, strings.TrimSpace(a.NameKanji))
+				}
+			}
+			if len(actors) > 0 {
+				info.Actors = actors
+			}
+		}
+		if len(combined.Categories) > 0 {
+			genres := []string{}
+			for _, g := range combined.Categories {
+				if strings.TrimSpace(g.NameJA) != "" {
+					genres = append(genres, strings.TrimSpace(g.NameJA))
+				}
+			}
+			if len(genres) > 0 {
+				info.Genres = genres
+			}
+		}
+		for _, img := range combined.Gallery {
+			if img.ImageFull != "" {
+				info.PreviewImages = append(info.PreviewImages, img.ImageFull)
+			}
+		}
+		if combined.JacketFullURL != "" {
+			info.CoverURL = combined.JacketFullURL
+		}
+		if combined.JacketThumbURL != "" {
+			info.ThumbURL = combined.JacketThumbURL
+		}
+		if combined.SampleURL != "" {
+			info.PreviewVideoURL = combined.SampleURL
+		}
+	}
+	if !info.IsValid() {
+		return nil, provider.ErrInfoNotFound
+	}
+	return info, nil
 }
 
 func (fz *FANZA) ParseMovieIDFromURL(rawURL string) (id string, err error) {
@@ -584,6 +770,12 @@ func (fz *FANZA) NormalizeMovieKeyword(keyword string) string {
 }
 
 func (fz *FANZA) SearchMovie(keyword string) ([]*model.MovieSearchResult, error) {
+	// Try the r18.dev JSON mirror first for DVD codes: the DMM RSC search
+	// below is dead (search now 307s to the age-check page, so the RSC
+	// payload has no __next_f). Non-code keywords fall through unchanged.
+	if info, err := fz.getMovieInfoByR18Dev(ParseNumber(keyword)); err == nil && info.IsValid() {
+		return []*model.MovieSearchResult{info.ToSearchResult()}, nil
+	}
 	if strings.Contains(keyword, "-") {
 		if results, err := fz.searchMovieNext(strings.Replace(keyword,
 			/* FANZA cannot search hyphened number */

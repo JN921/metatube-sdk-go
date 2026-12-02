@@ -1,0 +1,55 @@
+# Fork-only image build for the FANZA/JAV321 fix branch.
+# Upstream docker.yml only builds main/tags into
+# ghcr.io/metatube-community, so this one builds the fix branch into
+# this fork's own registry instead. Triggered by pushing to the branch
+# or manually from the Actions tab.
+name: Build Fork Docker Image
+
+on:
+  push:
+    branches:
+      - 'fix/fanza-jav321-r18dev'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+        with:
+          platforms: all
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+        with:
+          version: latest
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and Push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Dockerfile
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: |
+            ghcr.io/jn921/metatube-server:fix-fanza-jav321-r18dev
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
